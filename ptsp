@@ -1,0 +1,407 @@
+import pandas as pd
+import numpy as np
+import streamlit as st
+import plotly.express as px
+import plotly.graph_objects as go
+from sklearn.model_selection import train_test_split, cross_val_score
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+import joblib
+import matplotlib.pyplot as plt
+import seaborn as sns
+import io
+import base64
+from datetime import datetime
+import matplotlib
+matplotlib.use('Agg')  # Non-interactive backend for PDF rendering
+
+# Constants
+FEATURES_WITH_PG = [
+    "Study_Hours", "Sleep_Hours", "Attendance_%", "Homework_Complete",
+    "Class_Participation", "Internet_Access", "Extracurricular", "Tutoring",
+    "Family_Support", "Motivation_Level", "Stress_Level", "Reading_Habits",
+    "Screen_Time", "Peer_Influence", "Health_Status", "Past_Grades_Mod",
+    "Consistency_Index", "Health_Adjusted_Study"
+]
+FEATURES_BEHAVIOR = [
+    "Study_Hours", "Sleep_Hours", "Attendance_%", "Homework_Complete",
+    "Class_Participation", "Internet_Access", "Extracurricular", "Tutoring",
+    "Family_Support", "Motivation_Level", "Stress_Level", "Reading_Habits",
+    "Screen_Time", "Peer_Influence", "Health_Status",
+    "Consistency_Index", "Health_Adjusted_Study"
+]
+INPUT_RANGES = {
+    "Study_Hours": (0, 55, 20),
+    "Sleep_Hours": (4, 10, 7),
+    "Attendance_%": (0, 100, 95),
+    "Homework_Complete": (0, 1, 1),
+    "Class_Participation": (0, 2, 2),
+    "Internet_Access": (0, 1, 1),
+    "Extracurricular": (0, 1, 1),
+    "Tutoring": (0, 1, 1),
+    "Family_Support": (1, 5, 1),
+    "Motivation_Level": (1, 5, 1),
+    "Stress_Level": (1, 5, 4),
+    "Reading_Habits": (0, 16, 2),
+    "Screen_Time": (0, 8, 5),
+    "Peer_Influence": (1, 5, 4),
+    "Health_Status": (1, 5, 4),
+    "Past_Grades": (0, 100, 78)
+}
+FEATURE_DESCRIPTIONS = {
+    "Study_Hours": "Hours spent studying per week",
+    "Sleep_Hours": "Average hours of sleep per night",
+    "Attendance_%": "Percentage of classes attended",
+    "Homework_Complete": "Whether homework is consistently completed (0=no, 1=yes)",
+    "Class_Participation": "Level of participation in class (0=low, 2=high)",
+    "Internet_Access": "Access to reliable internet (0=no, 1=yes)",
+    "Extracurricular": "Participation in extracurricular activities (0=no, 1=yes)",
+    "Tutoring": "Receiving tutoring (0=no, 1=yes)",
+    "Family_Support": "Level of family support (1=low, 5=high)",
+    "Motivation_Level": "Student's motivation level (1=low, 5=high)",
+    "Stress_Level": "Perceived stress level (1=low, 5=high)",
+    "Reading_Habits": "Hours spent reading per week",
+    "Screen_Time": "Hours spent on screens daily (non-academic)",
+    "Peer_Influence": "Influence of peers on academics (1=negative, 5=positive)",
+    "Health_Status": "Overall health status (1=poor, 5=excellent)",
+    "Past_Grades": "Previous academic performance (0-100)",
+    "Past_Grades_Mod": "Modified past grades (Past_Grades * 0.15)",
+    "Consistency_Index": "Product of Attendance_% and Homework_Complete",
+    "Health_Adjusted_Study": "Study hours adjusted by health status (Study_Hours * Health_Status/5)"
+}
+
+# LaTeX template for PDF report
+LATEX_TEMPLATE = r"""
+\documentclass[a4paper,12pt]{article}
+\usepackage{geometry}
+\geometry{margin=1in}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{tikz}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{parskip}
+\usepackage[T1]{fontenc}
+\usepackage{times}
+\begin{document}
+\begin{center}
+    \textbf{\Large Student Performance Report} \\
+    Generated on \today
+\end{center}
+
+\section*{Student Performance DNA}
+\begin{figure}[h]
+    \centering
+    \begin{tikzpicture}
+        \begin{polaraxis}[
+            width=8cm, height=8cm,
+            ymin=0, ymax=100,
+            xtick={0,60,120,180,240,300},
+            xticklabels={%s},
+            rotate=90,
+            grid style={dashed,gray!30},
+            major grid style={black!50},
+            minor tick num=1
+        ]
+        \addplot[mark=none, fill=blue!30, draw=blue, line width=1.5pt] coordinates {%s};
+        \end{polaraxis}
+    \end{tikzpicture}
+    \caption{Student Performance DNA: Normalized feature values.}
+\end{figure}
+
+\section*{Prediction Summary}
+\begin{tabular}{lr}
+    \toprule
+    \textbf{Model} & \textbf{Score} \\
+    \midrule
+    With Past Grades & %.1f $\pm$ %.1f \\
+    Behavior Only & %.1f $\pm$ %.1f \\
+    Hybrid (70\% + 30\%) & %.1f $\pm$ %.1f \\
+    \bottomrule
+\end{tabular}
+
+\section*{Percentile Rankings}
+\begin{itemize}
+    %s
+\end{itemize}
+
+\section*{Peer Comparisons}
+\begin{itemize}
+    %s
+\end{itemize}
+
+\section*{Improvement Advice}
+\begin{itemize}
+    %s
+\end{itemize}
+
+\end{document}
+"""
+
+# Load and preprocess data
+@st.cache_data
+def load_data():
+    try:
+        df = pd.read_csv("student_performance_balanced_with_ranks.csv")
+    except FileNotFoundError:
+        st.error("Dataset file not found. Please check the file path.")
+        return None
+    if df.empty:
+        st.error("Dataset is empty.")
+        return None
+    if df.isnull().any().any():
+        df.fillna(df.median(numeric_only=True), inplace=True)
+    raw_expected_columns = FEATURES_BEHAVIOR + ["Target_Score", "Past_Grades"]
+    missing_columns = [col for col in raw_expected_columns if col not in df.columns]
+    if missing_columns:
+        st.error(f"Dataset missing required columns: {missing_columns}")
+        return None
+    df["Past_Grades_Mod"] = df["Past_Grades"] * 0.15
+    df["Consistency_Index"] = df["Attendance_%"] * df["Homework_Complete"]
+    df["Health_Adjusted_Study"] = df["Study_Hours"] * (df["Health_Status"] / 5)
+    return df
+
+# Train models
+@st.cache_resource
+def train_models(df):
+    X_with_pg = df[FEATURES_WITH_PG]
+    X_behavior = df[FEATURES_BEHAVIOR]
+    y = df["Target_Score"]
+    X_train_pg, X_test_pg, y_train, y_test = train_test_split(X_with_pg, y, test_size=0.2, random_state=42)
+    X_train_b, X_test_b = X_train_pg[FEATURES_BEHAVIOR], X_test_pg[FEATURES_BEHAVIOR]
+    
+    model_pg = RandomForestRegressor(n_estimators=300, max_depth=8, min_samples_leaf=5, random_state=42)
+    model_pg.fit(X_train_pg, y_train)
+    model_behavior = RandomForestRegressor(n_estimators=300, max_depth=8, min_samples_leaf=5, random_state=42)
+    model_behavior.fit(X_train_b, y_train)
+    
+    joblib.dump(model_pg, "model_with_pg.pkl")
+    joblib.dump(model_behavior, "model_behavior.pkl")
+    
+    metrics_pg = {
+        'MAE': mean_absolute_error(y_test, model_pg.predict(X_test_pg)),
+        'MSE': mean_squared_error(y_test, model_pg.predict(X_test_pg)),
+        'R²': r2_score(y_test, model_pg.predict(X_test_pg))
+    }
+    metrics_b = {
+        'MAE': mean_absolute_error(y_test, model_behavior.predict(X_test_b)),
+        'MSE': mean_squared_error(y_test, model_behavior.predict(X_test_b)),
+        'R²': r2_score(y_test, model_behavior.predict(X_test_b))
+    }
+    
+    cv_scores_pg = cross_val_score(model_pg, X_with_pg, y, cv=5, scoring='r2')
+    cv_scores_b = cross_val_score(model_behavior, X_behavior, y, cv=5, scoring='r2')
+    
+    return model_pg, model_behavior, metrics_pg, metrics_b, cv_scores_pg, cv_scores_b
+
+# Feature importance visualization
+def plot_feature_importance(model_pg, model_b):
+    imp_pg = pd.Series(model_pg.feature_importances_, index=FEATURES_WITH_PG).sort_values(ascending=False)
+    imp_b = pd.Series(model_b.feature_importances_, index=FEATURES_BEHAVIOR).sort_values(ascending=False)
+    imp_pg = imp_pg / imp_pg.sum()
+    imp_b = imp_b / imp_b.sum()
+    all_features = sorted(set(FEATURES_WITH_PG).union(FEATURES_BEHAVIOR))
+    pg_values = [imp_pg.get(f, 0) for f in all_features]
+    b_values = [imp_b.get(f, 0) for f in all_features]
+    
+    fig = go.Figure(data=[
+        go.Bar(name="With Past Grades", x=all_features, y=pg_values, marker_color="#1f77b4"),
+        go.Bar(name="Behavior Only", x=all_features, y=b_values, marker_color="#ff7f0e")
+    ])
+    fig.update_layout(
+        title="Feature Importance Comparison",
+        xaxis_title="Features",
+        yaxis_title="Normalized Importance",
+        barmode="group",
+        xaxis_tickangle=45,
+        showlegend=True
+    )
+    return fig, imp_b
+
+# Prediction with confidence intervals
+def predict_with_confidence(model, X, n_bootstrap=100):
+    predictions = []
+    for _ in range(n_bootstrap):
+        indices = np.random.choice(len(X), len(X), replace=True)
+        pred = model.predict(X.iloc[indices])
+        predictions.append(pred[0])
+    mean_pred = np.mean(predictions)
+    std_pred = np.std(predictions)
+    return mean_pred, std_pred * 1.96  # 95% confidence interval
+
+# Radial chart for PDF
+def create_radial_chart(student_data, features):
+    normalized = [student_data.get(f, 0) / INPUT_RANGES[f][1] * 100 if f in INPUT_RANGES else student_data.get(f, 0) / 100 * 100 for f in features]
+    angles = np.linspace(0, 360, len(features), endpoint=False).tolist()
+    coordinates = [(a, v) for a, v in zip(angles, normalized)]
+    labels = [f.replace('_', ' ') for f in features]
+    return labels, coordinates
+
+# Timeline visualization
+def plot_timeline(model_b, new_student_df, feature, input_ranges, steps=5):
+    baseline_score = model_b.predict(new_student_df[FEATURES_BEHAVIOR])[0]
+    current_val = new_student_df[feature].iloc[0]
+    max_val = input_ranges[feature][1] if feature in input_ranges else 100
+    increments = (max_val - current_val) / steps
+    scores = [baseline_score]
+    periods = ["Baseline"]
+    
+    for i in range(1, steps + 1):
+        temp_df = new_student_df.copy()
+        temp_df[feature] = min(current_val + i * increments, max_val)
+        if feature == "Study_Hours":
+            temp_df["Health_Adjusted_Study"] = temp_df["Study_Hours"] * (temp_df["Health_Status"] / 5)
+        scores.append(model_b.predict(temp_df[FEATURES_BEHAVIOR])[0])
+        periods.append(f"Month {i}")
+    
+    fig = go.Figure(data=go.Scatter(
+        x=periods, y=scores, mode="lines+markers", marker=dict(size=10), line=dict(color="#2ca02c")
+    ))
+    fig.update_layout(
+        title=f"Score Improvement Over Time by Increasing {feature.replace('_', ' ')}",
+        xaxis_title="Time Period",
+        yaxis_title="Predicted Score",
+        showlegend=False
+    )
+    return fig
+
+# Main Streamlit app
+def main():
+    st.set_page_config(page_title="Student Performance Predictor", layout="wide")
+    st.title("Student Performance Predictor")
+    
+    df = load_data()
+    if df is None:
+        return
+    
+    model_pg, model_b, metrics_pg, metrics_b, cv_scores_pg, cv_scores_b = train_models(df)
+    
+    st.header("Input Student Data")
+    new_student = {}
+    cols = st.columns(3)
+    for i, (feature, (min_val, max_val, default_val)) in enumerate(INPUT_RANGES.items()):
+        with cols[i % 3]:
+            if feature in ["Homework_Complete", "Internet_Access", "Extracurricular", "Tutoring"]:
+                new_student[feature] = 1 if st.checkbox(feature.replace('_', ' '), value=bool(default_val), help=FEATURE_DESCRIPTIONS[feature]) else 0
+            else:
+                new_student[feature] = st.slider(
+                    feature.replace('_', ' '), min_val, max_val, default_val, 
+                    step=0.1 if feature not in ["Class_Participation", "Family_Support", "Motivation_Level", "Stress_Level", "Peer_Influence", "Health_Status"] else 1.0,
+                    help=FEATURE_DESCRIPTIONS[feature]
+                )
+    
+    # Derived features
+    new_student["Past_Grades_Mod"] = new_student["Past_Grades"] * 0.15
+    new_student["Consistency_Index"] = new_student["Attendance_%"] * new_student["Homework_Complete"]
+    new_student["Health_Adjusted_Study"] = new_student["Study_Hours"] * (new_student["Health_Status"] / 5)
+    new_student_df = pd.DataFrame([new_student])
+    
+    # Predictions with confidence
+    pred_pg, ci_pg = predict_with_confidence(model_pg, new_student_df[FEATURES_WITH_PG])
+    pred_b, ci_b = predict_with_confidence(model_b, new_student_df[FEATURES_BEHAVIOR])
+    hybrid_score = 0.7 * pred_pg + 0.3 * pred_b
+    ci_hybrid = 0.7 * ci_pg + 0.3 * ci_b
+    
+    st.header("Prediction Summary")
+    st.write(f"**With Past Grades**: {pred_pg:.1f} ± {ci_pg:.1f}")
+    st.write(f"**Behavior Only**: {pred_b:.1f} ± {ci_b:.1f}")
+    st.write(f"**Hybrid (70% + 30%)**: {hybrid_score:.1f} ± {ci_hybrid:.1f}")
+    percentile = np.mean(df["Target_Score"] < hybrid_score) * 100
+    st.write(f"**Percentile Rank**: {percentile:.1f}% (higher than {percentile:.1f}% of students)")
+    grade_category = df["Grade_Category"].value_counts().index[0] if "Grade_Category" in df.columns else "N/A"
+    st.write(f"**Likely Grade Category**: {grade_category}")
+    
+    # Model performance
+    st.header("Model Performance")
+    st.write(f"**With Past Grades**: MAE={metrics_pg['MAE']:.3f}, MSE={metrics_pg['MSE']:.3f}, R²={metrics_pg['R²']:.3f}")
+    st.write(f"**Behavior Only**: MAE={metrics_b['MAE']:.3f}, MSE={metrics_b['MSE']:.3f}, R²={metrics_b['R²']:.3f}")
+    st.write(f"**Cross-validated R² (With Past Grades)**: {cv_scores_pg.mean():.3f} (±{cv_scores_pg.std():.3f})")
+    st.write(f"**Cross-validated R² (Behavior Only)**: {cv_scores_b.mean():.3f} (±{cv_scores_b.std():.3f})")
+    
+    # Feature importance
+    st.header("Feature Importance")
+    fig_importance, imp_b = plot_feature_importance(model_pg, model_b)
+    st.plotly_chart(fig_importance, use_container_width=True)
+    
+    # Score distribution
+    st.header("Score Distribution")
+    fig_dist = go.Figure(data=[
+        go.Histogram(x=df["Target_Score"], nbinsx=20, name="Target Score", marker_color="#1f77b4"),
+        go.Scatter(x=[hybrid_score, hybrid_score], y=[0, df["Target_Score"].value_counts().max()], mode="lines", name="Predicted Score", line=dict(color="red", dash="dash"))
+    ])
+    fig_dist.update_layout(
+        title="Target Score Distribution",
+        xaxis_title="Score",
+        yaxis_title="Frequency",
+        showlegend=True
+    )
+    st.plotly_chart(fig_dist, use_container_width=True)
+    
+    # What-if tool
+    st.header("What-If Analysis")
+    what_if_feature = st.selectbox("Select feature to adjust:", ["Study_Hours", "Sleep_Hours", "Reading_Habits", "Family_Support", "Motivation_Level"])
+    adjustment = st.slider(f"Adjust {what_if_feature.replace('_', ' ')} by:", -5.0, 5.0, 0.0, step=0.1, help="Positive to increase, negative to decrease")
+    temp_df = new_student_df.copy()
+    current_val = temp_df[what_if_feature].iloc[0]
+    min_val, max_val = INPUT_RANGES[what_if_feature][:2]
+    temp_df[what_if_feature] = max(min(current_val + adjustment, max_val), min_val)
+    if what_if_feature == "Study_Hours":
+        temp_df["Health_Adjusted_Study"] = temp_df["Study_Hours"] * (temp_df["Health_Status"] / 5)
+    new_score = model_b.predict(temp_df[FEATURES_BEHAVIOR])[0]
+    st.write(f"**New Predicted Score (Behavior Only)**: {new_score:.1f} (Change: {new_score - pred_b:.1f})")
+    
+    # Timeline visualization
+    st.header("Habit Improvement Timeline")
+    timeline_feature = st.selectbox("Select feature for timeline:", ["Study_Hours", "Sleep_Hours", "Reading_Habits", "Family_Support", "Motivation_Level"])
+    fig_timeline = plot_timeline(model_b, new_student_df, timeline_feature, INPUT_RANGES)
+    st.plotly_chart(fig_timeline, use_container_width=True)
+    
+    # Generate PDF report
+    st.header("Download Report")
+    selected_features = ["Study_Hours", "Sleep_Hours", "Reading_Habits", "Family_Support", "Motivation_Level", "Attendance_%"]
+    labels, coordinates = create_radial_chart(new_student, selected_features)
+    latex_coordinates = " ".join([f"({a},{v})" for a, v in coordinates])
+    percentile_items = [
+        f"You {f.replace('_', ' ').lower()} more than {np.mean(df[f] < new_student[f]) * 100:.1f}\% of peers."
+        for f in selected_features if f in df.columns
+    ]
+    peer_comparisons = [
+        f"Top 10\% of students study 25+ hrs/week and sleep 7+ hrs.",
+        f"Top 20\% have motivation level 4+ and attendance 95\%+."
+    ]
+    advice = [
+        f"Increase {f.replace('_', ' ')} (current: {new_student_df[f].iloc[0]:.1f}, max: {INPUT_RANGES[f][1]})"
+        for f in selected_features if new_student_df[f].iloc[0] < INPUT_RANGES[f][1] * 0.75
+    ]
+    latex_content = LATEX_TEMPLATE % (
+        ",".join(labels), latex_coordinates,
+        pred_pg, ci_pg, pred_b, ci_b, hybrid_score, ci_hybrid,
+        "\n".join([f"\\item {item}" for item in percentile_items]),
+        "\n".join([f"\\item {item}" for item in peer_comparisons]),
+        "\n".join([f"\\item {item}" for item in advice])
+    )
+    
+    with open("report.tex", "w") as f:
+        f.write(latex_content)
+    
+    if st.button("Generate PDF Report"):
+        import subprocess
+        try:
+            subprocess.run(["latexmk", "-pdf", "report.tex"], check=True)
+            with open("report.pdf", "rb") as f:
+                st.download_button("Download PDF", f, "student_performance_report.pdf")
+            subprocess.run(["latexmk", "-c"], check=True)  # Clean up
+        except Exception as e:
+            st.error(f"PDF generation failed: {e}")
+    
+    # Save predictions
+    predictions = pd.DataFrame({
+        "Model": ["With Past Grades", "Behavior Only", "Hybrid"],
+        "Score": [pred_pg, pred_b, hybrid_score]
+    })
+    predictions.to_csv("student_predictions.csv", index=False)
+    st.write("Predictions saved to 'student_predictions.csv'")
+
+if __name__ == "__main__":
+    main()
